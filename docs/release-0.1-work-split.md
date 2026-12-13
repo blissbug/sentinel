@@ -11,7 +11,7 @@
 - ✅ Configure Docker Compose services for the API, PostgreSQL and Redis from a scaffold - **You**.
 - ✅ Implement `/readyz` dependency checks using the provided interfaces and tests - **You**, with Codex completing error handling and integration.
 - ✅ Scaffold the project, configuration, endpoint tests and Compose structure; explain how they fit together - **Codex**.
-- 🟡 Complete migration setup, metrics, Dockerfile, CI, tooling and remaining tests; review your setup and verify the stack - **Codex**. Local checks pass; hosted CI and the exact Make targets still need verification.
+- ✅ Complete migration setup, metrics, Dockerfile, CI, tooling and remaining tests; review your setup and verify the stack - **Codex**. Local stack and hosted CI checks pass.
 
 ## M1 - Identity and tenant isolation
 
