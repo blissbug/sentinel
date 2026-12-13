@@ -1,0 +1,68 @@
+[project]
+name = "sentinel-gateway"
+version = "0.1.0"
+description = "Security and execution governance gateway for AI agents"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "pydantic>=2,<3",
+    "pydantic-settings",
+    "sqlalchemy[asyncio]>=2,<3",
+    "asyncpg",
+    "alembic",
+    "redis",
+    "httpx",
+    "structlog",
+    "prometheus-client",
+    "typer",
+    "mcp",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "hypothesis",
+    "pytest-repeat",
+    "ruff",
+    "mypy",
+    "import-linter",
+    "testcontainers",
+    "pre-commit",
+]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.mypy]
+strict = true
+
+[[tool.mypy.overrides]]
+module = "asyncpg"
+ignore_missing_imports = true
+
+[tool.importlinter]
+root_package = "sentinel"
+
+[[tool.importlinter.contracts]]
+name = "Policy stays independent of persistence and execution"
+type = "forbidden"
+source_modules = ["sentinel.policy"]
+forbidden_modules = ["sentinel.db", "sentinel.governance", "sentinel.llm"]
+
+[[tool.importlinter.contracts]]
+name = "DLP stays independent of persistence"
+type = "forbidden"
+source_modules = ["sentinel.dlp"]
+forbidden_modules = ["sentinel.db"]
+
+[[tool.importlinter.contracts]]
+name = "Other modules do not depend on the demo"
+type = "forbidden"
+source_modules = ["sentinel.policy", "sentinel.db", "sentinel.governance", "sentinel.llm", "sentinel.dlp"]
+forbidden_modules = ["sentinel.demo"]
+
+[tool.ruff]
+extend-exclude = [".uv-cache"]
+
