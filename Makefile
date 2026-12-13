@@ -5,7 +5,7 @@ up:
 down:
 	docker compose down
 test:
-	uv run pytest
+	uv run python -m pytest
 lint:
 	uv run ruff check .
 	uv run lint-imports
