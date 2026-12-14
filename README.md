@@ -1,6 +1,62 @@
 # Sentinel
 
-Sentinel is being built milestone by milestone as an MCP security gateway.
+Sentinel is being built as a security gateway for MCP (Model Context Protocol) traffic. The intended gateway will sit between a client and tools it wants to use, so Sentinel can enforce security rules before a request reaches those tools.
+
+Today the project has the service and identity foundation. **It does not yet proxy MCP requests or enforce tool policies.** It is a development build, not a production-ready gateway.
+
+## What is built
+
+### M0: service foundation
+
+- A FastAPI application, a Docker Compose development stack with PostgreSQL and Redis, and database migrations with Alembic.
+- `GET /healthz` reports that the service is running. `GET /readyz` checks PostgreSQL and Redis connectivity. `GET /metrics` exposes metrics.
+- Automated checks for formatting, types, module boundaries and tests, with a GitHub Actions workflow.
+
+Readiness checks connectivity; they do not prove that identity is configured correctly or that migrations are up to date.
+
+### M1: organizations and identity
+
+- Organizations hold users, agents and API keys. Every tenant-owned record belongs to an organization.
+- Human users can have roles. Agents represent non-human identities. Keys are either `admin` or `exec` keys; the current admin API requires a human with the admin role and an admin key.
+- Admin endpoints create users, assign roles, create agents, issue keys and revoke keys. The organization comes from the authenticated key, not from a client-supplied tenant ID.
+- API key secrets are generated with cryptographic randomness. The database stores a keyed digest, and a newly issued raw key is returned once.
+- PostgreSQL row-level security limits access to the current organization. Tenant-aware foreign keys also prevent records from pointing across organizations.
+- Redis backs an authentication-failure throttle. Authentication fails closed when required security dependencies are unavailable. Key records may be cached for up to five seconds, so revocations can take up to that long to be observed.
+- A privileged one-time bootstrap command creates the first organization, human admin and admin key. A separate operator command can create further organizations.
+
+The identity controls have automated tests but have not been independently audited. The MCP gateway and later milestones still need to be built and verified.
+
+## How a request reaches the database
+
+For an existing admin key, a typical request follows this path:
+
+```text
+Client -> FastAPI admin endpoint -> authenticate key
+                                      |-> Redis: failure throttle
+                                      |-> PostgreSQL: exact key-prefix lookup
+                                      |-> verify digest and identity status
+                                  -> check admin key and human role
+                                  -> begin tenant-scoped transaction
+                                  -> PostgreSQL RLS checks each row
+```
+
+The prefix identifies a candidate key; it is not the secret. The complete presented key is checked against the stored digest using a server-side pepper. The lookup returns the organization associated with the key. The application then sets that organization for the database transaction, and PostgreSQL policies enforce which rows it can read or write. Composite foreign keys add another check against cross-organization references.
+
+PostgreSQL roles and Sentinel user roles serve different purposes: the restricted `sentinel_app` database role limits what the application connection can do, while a human's `admin` role controls access to Sentinel's admin endpoints. The privileged migration and bootstrap connections are separate from the running API connection.
+
+## Admin API
+
+All of these endpoints require a valid human admin key:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/admin/v1/users` | Create a human user |
+| POST | `/admin/v1/users/{user_id}/roles` | Assign a role to a user |
+| POST | `/admin/v1/agents` | Create an agent |
+| POST | `/admin/v1/api-keys` | Issue an admin or execution key |
+| POST | `/admin/v1/api-keys/{key_id}/revoke` | Revoke a key |
+
+Execution keys are part of the identity model; an MCP execution endpoint is not built yet. Save a new key when it is returned: its raw value is not stored for later retrieval.
 
 ## Run the development stack
 
@@ -14,16 +70,41 @@ $env:DATABASE_URL = 'postgresql://sentinel_local:replace-with-a-local-password@p
 docker compose up --build
 ```
 
-For passwords containing URL-special characters, percent-encode the password in `DATABASE_URL`.
-The API listens on `127.0.0.1:8080`. Check `/healthz`, `/readyz`, and `/metrics`.
-PostgreSQL stores its data in a Docker volume; changing the environment variables later does not change an existing database's credentials.
-These instructions are for local development, not a public deployment.
+For passwords containing URL-special characters, percent-encode the password in the URL. The API listens on `127.0.0.1:8080`. PostgreSQL stores its data in a Docker volume; changing environment variables later does not change an existing database's credentials.
 
-## Database migrations
+This initial connection uses the development database owner. It is enough to start the service and check connectivity, but **identity authentication rejects it**. Set up the restricted connection and identity below before using the admin API.
 
-Migrations use `MIGRATION_DATABASE_URL`, separately from the API's `DATABASE_URL`.
-For the initial role migration, it must point to a PostgreSQL account allowed to create roles.
-Use an async SQLAlchemy URL beginning with `postgresql+asyncpg://`, then run `make migrate`
-(or `uv run alembic upgrade head`). The migration creates login roles without passwords;
-M1 will configure credentials, grants and the application's restricted database connection.
-The current local API uses the development database owner and is not suitable for production.
+## Migrate and set up identity
+
+1. Set `MIGRATION_DATABASE_URL` to an authorized migration connection, using an async SQLAlchemy URL beginning with `postgresql+asyncpg://`. The initial migration requires permission to create PostgreSQL roles.
+2. Run the migrations. Provision a password for the `sentinel_app` database role using your database administrator's secure procedure.
+3. Set the API's `DATABASE_URL` to a `postgresql://` connection as `sentinel_app`. Authentication rejects other database roles and roles with superuser or RLS-bypass privileges.
+4. Set `SENTINEL_KEY_PEPPER` to a secret of at least 32 bytes, stored outside the repository. Set `BOOTSTRAP_DATABASE_URL` to a privileged `postgresql://` connection allowed to create the initial records despite RLS.
+5. Run `sentinel init ORGANIZATION ADMIN_SUBJECT` against an empty installation. Save the admin key it prints, and remove the bootstrap credential from the runtime environment afterward. Use the privileged `sentinel add-org` command for subsequent organizations.
+
+With the local Compose stack, migrations and bootstrap can run inside the API image, where the `postgres` hostname is reachable. Set the URLs and pepper in your shell instead of committing them:
+
+```powershell
+docker compose build api
+docker compose run --rm --no-deps -e MIGRATION_DATABASE_URL api /app/.venv/bin/alembic upgrade head
+docker compose run --rm --no-deps -e BOOTSTRAP_DATABASE_URL -e SENTINEL_KEY_PEPPER api /app/.venv/bin/python -m sentinel.cli init "My organization" "admin@example.test"
+docker compose up -d api
+```
+
+The last command recreates the API using the current Compose configuration; ensure `DATABASE_URL` points to `sentinel_app` first. Protect the pepper, database passwords and printed key as credentials. `SENTINEL_KEY_CACHE_SECONDS=0` disables the key-record cache; the maximum is five seconds.
+
+## Project map
+
+| Location | Responsibility |
+| --- | --- |
+| `sentinel/app.py` | FastAPI application and route registration |
+| `sentinel/identity/` | Key generation, authentication and admin endpoints |
+| `sentinel/db/` | Database access and tenant-scoped transactions |
+| `sentinel/redis_keys.py` | Redis key construction |
+| `sentinel/cli.py` | Privileged organization and admin bootstrap commands |
+| `alembic/versions/` | Database schema, roles and security policies |
+| `tests/` | Unit and integration tests, including tenant isolation |
+
+## Run checks
+
+With Python and `uv` installed, run `uv run pytest`. Integration tests use disposable PostgreSQL and Redis containers and require Docker. The project also configures Ruff, mypy and import-linter; see `Makefile` for the available check commands.

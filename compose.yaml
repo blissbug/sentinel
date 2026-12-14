@@ -17,6 +17,8 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
       REDIS_URL: redis://redis:6379/0
+      SENTINEL_KEY_PEPPER: ${SENTINEL_KEY_PEPPER:-}
+      SENTINEL_KEY_CACHE_SECONDS: ${SENTINEL_KEY_CACHE_SECONDS:-5}
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:

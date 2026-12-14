@@ -30,7 +30,7 @@ def test_unrecognized_key_kind_is_rejected() -> None:
         generate_key("other")
 
 
-def test_digest_uses_hmac_sha256_over_the_complete_key() -> None:
+def test_FR_AUTH_01_digest_uses_hmac_sha256_over_the_complete_key() -> None:
     key = generate_key("exec")
     pepper = b"test-pepper"
     expected = hmac.digest(pepper, key.encode("utf-8"), hashlib.sha256)

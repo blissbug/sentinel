@@ -7,6 +7,7 @@ from fastapi import FastAPI, Response, status
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from sentinel import readiness
+from sentinel.identity.admin import router as admin_router
 
 
 @asynccontextmanager
@@ -25,6 +26,7 @@ def create_app() -> FastAPI:
     It reports process health and does not check external dependencies.
     """
     app = FastAPI(lifespan=lifespan)
+    app.include_router(admin_router)
     @app.get("/healthz",status_code=status.HTTP_200_OK)
     def health() -> dict[str,str]:
         return {
