@@ -8,6 +8,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from sentinel import readiness
 from sentinel.identity.admin import router as admin_router
+from sentinel.identity.policies import router as policy_router
 
 
 @asynccontextmanager
@@ -27,6 +28,7 @@ def create_app() -> FastAPI:
     """
     app = FastAPI(lifespan=lifespan)
     app.include_router(admin_router)
+    app.include_router(policy_router)
     @app.get("/healthz",status_code=status.HTTP_200_OK)
     def health() -> dict[str,str]:
         return {

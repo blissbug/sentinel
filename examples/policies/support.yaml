@@ -1,0 +1,19 @@
+version: 1
+name: support-policy
+roles: [support_agent]
+defaults:
+  decision: deny
+  fail_mode: closed
+rules:
+  - id: allow-support-reads
+    scope: role:support_agent
+    effect: allow
+    tools: [get_customer, get_order, search_documents]
+    bind_args:
+      tenant_id: "$identity.tenant_id"
+    description: Allow support reads within the authenticated tenant.
+  - id: deny-bulk-export
+    scope: tenant
+    effect: deny
+    tools: [export_customer_data]
+    description: Do not allow bulk customer-data export.

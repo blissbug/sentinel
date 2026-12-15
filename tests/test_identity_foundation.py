@@ -7,10 +7,11 @@ import sys
 import time
 from types import SimpleNamespace
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
+import redis
 from fastapi import Depends
 from fastapi.testclient import TestClient
 from testcontainers.core.container import DockerContainer
@@ -330,8 +331,21 @@ def test_FR_AUTH_04_FR_AUTH_08_admin_authorization_and_revocation(database_url: 
                 time.sleep(1)
         else:
             pytest.fail("Redis port was not published")
+        redis_host = redis_container.get_container_host_ip()
+        for _ in range(30):
+            try:
+                redis_client = redis.Redis(host=redis_host, port=int(redis_port), socket_connect_timeout=1)
+                try:
+                    if redis_client.ping():
+                        break
+                finally:
+                    redis_client.close()
+            except redis.exceptions.RedisError:
+                time.sleep(1)
+        else:
+            pytest.fail("Redis did not become ready")
         monkeypatch.setenv("DATABASE_URL", database_url.replace("test_admin:test_password", "sentinel_app:test_app_password"))
-        monkeypatch.setenv("REDIS_URL", f"redis://{redis_container.get_container_host_ip()}:{redis_port}/0")
+        monkeypatch.setenv("REDIS_URL", f"redis://{redis_host}:{redis_port}/0")
         monkeypatch.setenv("SENTINEL_KEY_PEPPER", pepper.decode())
         monkeypatch.setenv("SENTINEL_KEY_CACHE_SECONDS", "0")
         app = create_app()
@@ -356,6 +370,8 @@ def test_FR_AUTH_04_FR_AUTH_08_admin_authorization_and_revocation(database_url: 
             for path in (
                 "/admin/v1/users", f"/admin/v1/users/{user_id}/roles", "/admin/v1/agents",
                 "/admin/v1/api-keys", f"/admin/v1/api-keys/{admin_key_id}/revoke",
+                "/admin/v1/policies", "/admin/v1/policies/validate", "/admin/v1/policies/dry-run",
+                f"/admin/v1/policies/{user_id}/activate", f"/admin/v1/policies/{user_id}/rollback",
             ):
                 assert client.post(path, json={}, headers={"Authorization": f"Bearer {exec_key}"}).status_code == 403
             redis_url = os.environ["REDIS_URL"]
@@ -465,3 +481,191 @@ def test_identity_migration_round_trip_revokes_old_grants(database_url: str) -> 
 
     asyncio.run(verify_downgrade())
     subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], env=env, check=True, timeout=60)
+
+
+@pytest.mark.asyncio
+async def test_policy_versions_are_tenant_isolated_and_immutable(database_url: str) -> None:
+    connection = await asyncpg.connect(database_url, timeout=5)
+    tenant_a, tenant_b, user_a, set_a, set_b, version_a = (uuid4() for _ in range(6))
+    try:
+        for tenant in (tenant_a, tenant_b):
+            await connection.execute("INSERT INTO organizations (id, name, status) VALUES ($1, $2, 'active')", tenant, str(tenant))
+        await connection.execute(
+            "INSERT INTO human_users (id, tenant_id, subject, display_name, status) VALUES ($1, $2, 'policy-admin', 'Admin', 'active')",
+            user_a, tenant_a,
+        )
+        await connection.execute(
+            "INSERT INTO policy_sets (id, tenant_id, name) VALUES ($1, $2, 'set-a'), ($3, $4, 'set-b')",
+            set_a, tenant_a, set_b, tenant_b,
+        )
+        await connection.execute(
+            "INSERT INTO policy_versions (id, tenant_id, policy_set_id, version, document, created_by) "
+            "VALUES ($1, $2, $3, 1, '{}'::jsonb, $4)", version_a, tenant_a, set_a, user_a,
+        )
+        event_a = uuid4()
+        await connection.execute(
+            "INSERT INTO policy_events (id, tenant_id, policy_set_id, version_id, action, actor_id, document_hash, diff_hash) "
+            "VALUES ($1, $2, $3, $4, 'upload', $5, 'hash', 'diff')", event_a, tenant_a, set_a, version_a, user_a,
+        )
+        incident_a = uuid4()
+        await connection.execute(
+            "INSERT INTO policy_incidents (id, tenant_id, policy_set_id, version_id, user_id, code) "
+            "VALUES ($1, $2, $3, $4, $5, 'COND_ERROR')", incident_a, tenant_a, set_a, version_a, user_a,
+        )
+        with pytest.raises(asyncpg.RaiseError):
+            await connection.execute("UPDATE policy_versions SET document = '{\"changed\": true}' WHERE id = $1", version_a)
+        async with connection.transaction():
+            await connection.execute("SET LOCAL ROLE sentinel_app")
+            await connection.execute("SELECT set_config('app.tenant_id', $1, true)", str(tenant_b))
+            assert await connection.fetchval("SELECT count(*) FROM policy_versions WHERE id = $1", version_a) == 0
+            assert await connection.fetchval("SELECT count(*) FROM policy_sets WHERE id = $1", set_a) == 0
+            assert await connection.fetchval("SELECT count(*) FROM policy_events WHERE id = $1", event_a) == 0
+            assert await connection.fetchval("SELECT count(*) FROM policy_incidents WHERE id = $1", incident_a) == 0
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                async with connection.transaction():
+                    await connection.execute(
+                        "INSERT INTO policy_sets (id, tenant_id, name) VALUES ($1, $2, 'wrong')", uuid4(), tenant_a
+                    )
+            with pytest.raises(asyncpg.ForeignKeyViolationError):
+                async with connection.transaction():
+                    await connection.execute("UPDATE policy_sets SET active_version_id = $1 WHERE id = $2", version_a, set_b)
+    finally:
+        await connection.close(timeout=2)
+
+
+def test_policy_admin_upload_activate_and_tenant_isolation(database_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import HTTPException
+
+    from sentinel.identity.admin import admin_principal
+    from sentinel.identity.policy_store import (
+        evaluate_stored_policy,
+        load_policy_version,
+    )
+
+    tenant_a, tenant_b, user_a, user_b = (uuid4() for _ in range(4))
+
+    async def seed() -> None:
+        connection = await asyncpg.connect(database_url, timeout=5)
+        try:
+            await connection.execute("ALTER ROLE sentinel_app PASSWORD 'test_app_password'")
+            for tenant, user in ((tenant_a, user_a), (tenant_b, user_b)):
+                await connection.execute("INSERT INTO organizations (id, name, status) VALUES ($1, $2, 'active')", tenant, str(tenant))
+                await connection.execute(
+                    "INSERT INTO human_users (id, tenant_id, subject, display_name, status) VALUES ($1, $2, 'admin', 'Admin', 'active')",
+                    user, tenant,
+                )
+        finally:
+            await connection.close()
+
+    asyncio.run(seed())
+    monkeypatch.setenv("DATABASE_URL", database_url.replace("test_admin:test_password", "sentinel_app:test_app_password"))
+    principal = identity_auth.Principal(tenant_a, uuid4(), "admin", None, user_a, ("admin",))
+    app = create_app()
+    app.dependency_overrides[admin_principal] = lambda: principal
+    source = "version: 1\nname: support\nrules: [{id: r, scope: tenant, effect: allow, tools: [read]}]\n"
+    with TestClient(app) as client:
+        assert client.post("/admin/v1/policies/validate", json={"source": source}).status_code == 200
+        simulated = client.post("/admin/v1/policies/dry-run", json={
+            "source": source, "tool": "read", "arguments": {}, "argument_schema": {"type": "object"},
+        })
+        assert simulated.status_code == 200
+        assert simulated.json()["decision"] == "allow"
+        first = client.post("/admin/v1/policies", json={"source": source})
+        assert first.status_code == 201, first.text
+        second = client.post("/admin/v1/policies", json={"source": source})
+        assert second.status_code == 201, second.text
+        assert second.json()["version"] == 2
+        set_id = first.json()["policy_set_id"]
+        first_id = first.json()["version_id"]
+        second_id = second.json()["version_id"]
+        assert client.post(f"/admin/v1/policies/{set_id}/rollback", json={"version_id": first_id}).status_code == 409
+        assert client.post(f"/admin/v1/policies/{set_id}/activate", json={"version_id": second_id}).status_code == 200
+        assert client.post(f"/admin/v1/policies/{set_id}/rollback", json={"version_id": first_id}).status_code == 200
+        assert client.post(f"/admin/v1/policies/{set_id}/rollback", json={"version_id": second_id}).status_code == 409
+        loaded = asyncio.run(load_policy_version(principal, UUID(set_id)))
+        assert loaded.version_id == UUID(first_id)
+        assert loaded.policy.name == "support"
+        evaluated = asyncio.run(evaluate_stored_policy(principal, UUID(set_id), "read", {}, {"type": "object"}, {}))
+        assert evaluated.authorization is not None
+        assert evaluated.authorization.policy_version == first_id
+
+        skip_source = """
+version: 1
+name: skip-test
+rules:
+  - {id: allow, scope: tenant, effect: allow, tools: [read]}
+  - id: signal-deny
+    scope: tenant
+    effect: deny
+    tools: [read]
+    when: {signal: risk, gt: 5}
+    on_unavailable: skip
+    justification: approved exception
+"""
+        skip_upload = client.post("/admin/v1/policies", json={"source": skip_source})
+        assert skip_upload.status_code == 201, skip_upload.text
+        skip_set = skip_upload.json()["policy_set_id"]
+        skip_version = skip_upload.json()["version_id"]
+        assert client.post(f"/admin/v1/policies/{skip_set}/activate", json={"version_id": skip_version}).status_code == 200
+        skipped = asyncio.run(evaluate_stored_policy(principal, UUID(skip_set), "read", {}, {"type": "object"}, {}))
+        assert skipped.authorization is not None
+        assert skipped.incidents == ("COND_ERROR",)
+
+        async def verify_incident() -> None:
+            connection = await asyncpg.connect(database_url, timeout=5)
+            try:
+                count = await connection.fetchval("SELECT count(*) FROM policy_incidents WHERE tenant_id = $1 AND version_id = $2",
+                                                  tenant_a, UUID(skip_version))
+                assert count == 1
+            finally:
+                await connection.close()
+
+        asyncio.run(verify_incident())
+
+        async def set_incident_permission(allow: bool) -> None:
+            connection = await asyncpg.connect(database_url, timeout=5)
+            try:
+                statement = ("GRANT INSERT ON policy_incidents TO sentinel_app" if allow
+                             else "REVOKE INSERT ON policy_incidents FROM sentinel_app")
+                await connection.execute(statement)
+            finally:
+                await connection.close()
+
+        asyncio.run(set_incident_permission(False))
+        try:
+            with pytest.raises(HTTPException) as incident_failure:
+                asyncio.run(evaluate_stored_policy(principal, UUID(skip_set), "read", {}, {"type": "object"}, {}))
+            assert incident_failure.value.detail == "POLICY_UNAVAILABLE"
+        finally:
+            asyncio.run(set_incident_permission(True))
+
+        async def revoke_version() -> None:
+            connection = await asyncpg.connect(database_url, timeout=5)
+            try:
+                await connection.execute("UPDATE policy_versions SET revoked_at = now() WHERE id = $1", UUID(second_id))
+            finally:
+                await connection.close()
+
+        asyncio.run(revoke_version())
+        assert client.post(f"/admin/v1/policies/{set_id}/activate", json={"version_id": second_id}).status_code == 409
+        with pytest.raises(HTTPException) as revoked:
+            asyncio.run(load_policy_version(principal, UUID(set_id), UUID(second_id)))
+        assert revoked.value.detail == "POLICY_REVOKED"
+        principal = identity_auth.Principal(tenant_b, uuid4(), "admin", None, user_b, ("admin",))
+        assert client.post(f"/admin/v1/policies/{set_id}/activate", json={"version_id": first_id}).status_code == 404
+        with pytest.raises(HTTPException) as unavailable:
+            asyncio.run(load_policy_version(principal, UUID(set_id), UUID(first_id)))
+        assert unavailable.value.detail == "POLICY_UNAVAILABLE"
+
+    async def verify_audit() -> None:
+        connection = await asyncpg.connect(database_url, timeout=5)
+        try:
+            events = await connection.fetch("SELECT action, document_hash, diff_hash FROM policy_events WHERE tenant_id = $1 AND policy_set_id = $2",
+                                            tenant_a, UUID(set_id))
+            assert sorted(event["action"] for event in events) == ["activate", "rollback", "upload", "upload"]
+            assert len({event["document_hash"] for event in events}) == 1
+            assert all(len(event["diff_hash"]) == 64 for event in events)
+        finally:
+            await connection.close()
+
+    asyncio.run(verify_audit())

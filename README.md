@@ -4,6 +4,39 @@ Sentinel is being built as a security gateway for MCP (Model Context Protocol) t
 
 Today the project has the service and identity foundation. **It does not yet proxy MCP requests or enforce tool policies.** It is a development build, not a production-ready gateway.
 
+## Current flow at a glance
+
+```text
+Admin with API key
+        |
+        v
+FastAPI -> check Redis throttle -> find and verify key in PostgreSQL
+        -> check human admin role -> set organization for transaction
+        -> PostgreSQL checks row access -> admin operation -> response
+```
+
+For example, an Acme administrator can create a user or agent, issue an API key, or revoke a key. Sentinel identifies Acme from the authenticated key; the request cannot select another organization by providing a tenant ID. The first Acme administrator has been bootstrapped in the local development database. Other demo identities are planned, not created yet.
+
+The planned next step is a policy engine. After later milestones add the MCP gateway, Sentinel will use these identities and policies to decide whether to forward tool requests. That execution flow is not implemented today.
+
+M2 has started with a condition evaluator for scalar `eq` and `ne`, list membership `in`, numeric comparisons, string prefix and bounded RE2 regex checks, existence, and three-valued `all`, `any`, and `not`. A decision combiner applies deny, approval and allow precedence to evaluated rules. Trusted scalar bindings can target nested argument paths, with conflicts rejected before schema validation. Initial YAML/schema validation, semantic lint, immutable policy snapshots, and migration `0004` for tenant-isolated policy sets and versions are present. The support-policy example is in `examples/policies/support.yaml`. Full policy schema, advanced binding behavior and gateway integration are still outstanding.
+
+To check the example against the validation currently implemented:
+
+```powershell
+uv run sentinel policy validate examples/policies/support.yaml
+```
+
+Validation is not policy activation and does not enforce access to tools.
+
+For a local simulation of the example request and its explain trace:
+
+```powershell
+uv run sentinel policy test examples/policies/support.yaml examples/policies/support-request.json
+```
+
+The preliminary evaluator supports string-glob resource rules using an explicitly supplied trusted top-level resource field and returns the union of supported redaction obligations. It fails closed for unsupported resource matchers or obligations and schema features requiring safe resolution. For a justified unavailable-signal skip, stored-policy evaluation records the condition-error incident before issuing a capability. No gateway currently consumes capabilities or enforces redactions. Policy upload, activation, rollback, dry-run, and active/pinned version loading have initial implementations; per-call revocation and full integration remain outstanding.
+
 ## What is built
 
 ### M0: service foundation
@@ -60,7 +93,13 @@ Execution keys are part of the identity model; an MCP execution endpoint is not 
 
 ## Run the development stack
 
-Install Docker with Compose, then set these environment variables in PowerShell:
+For an already configured local checkout, start the services using its private `.env` file:
+
+```powershell
+docker compose up -d
+```
+
+The API listens on `127.0.0.1:8080`. The `.env` file contains credentials and must remain private. For a new development setup, install Docker with Compose and configure the database and identity as described below. The following owner connection is a starting point for setup only:
 
 ```powershell
 $env:POSTGRES_USER = 'sentinel_local'

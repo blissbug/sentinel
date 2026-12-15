@@ -1,0 +1,13 @@
+{
+  "tenant_id": "acme",
+  "tool": "get_customer",
+  "roles": ["support_agent"],
+  "arguments": {},
+  "argument_schema": {
+    "type": "object",
+    "properties": {"tenant_id": {"type": "string"}},
+    "required": ["tenant_id"],
+    "additionalProperties": false
+  },
+  "signals": {}
+}
