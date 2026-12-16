@@ -4,7 +4,7 @@ import fnmatch
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID
 
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
@@ -88,6 +88,8 @@ class PolicyOutcome:
     redact: tuple[str, ...] = ()
     authorization: Authorized | None = None
     incidents: tuple[str, ...] = ()
+    matched_rule_ids: tuple[str, ...] = ()
+    policy_version: str | None = None
 
 
 def _unsafe_schema(value: object) -> bool:
@@ -222,6 +224,7 @@ def _evaluate_policy(
         evaluated: list[EvaluatedRule] = []
         explain: list[tuple[str, ConditionResult]] = []
         redact_union: set[str] = set()
+        matched_rule_ids: list[str] = []
         encountered_error = False
         for rule in selected:
             condition = json.loads(rule.condition_json) if rule.condition_json is not None else None
@@ -236,15 +239,24 @@ def _evaluate_policy(
                 result = ConditionResult.TRUE if condition is None else evaluate_condition(condition, context)
             match_result = ConditionResult.FALSE if unavailable and rule.on_unavailable == "skip" else result
             evaluated.append(EvaluatedRule(RuleEffect(rule.effect), match_result))
+            matched = match_result is ConditionResult.TRUE or (
+                match_result is ConditionResult.ERROR and rule.effect in ("deny", "require_approval")
+            )
+            if matched:
+                matched_rule_ids.append(rule.id)
             explain.append((rule.id, result))
-            if result is ConditionResult.TRUE and rule.effect in ("allow", "require_approval"):
+            if matched and rule.effect in ("allow", "require_approval"):
                 redact_union.update(obligations[rule.id])
         decision = combine_rules(evaluated)
-        reasons: tuple[str, ...] = ()
+        reasons: tuple[str, ...]
         if decision is Decision.DENY:
             explicit = any(rule.effect is RuleEffect.DENY and rule.condition is not ConditionResult.FALSE
                            for rule in evaluated)
             reasons = ("EXPLICIT_DENY" if explicit else "NO_MATCHING_ALLOW",)
+        elif decision is Decision.REQUIRE_APPROVAL:
+            reasons = ("APPROVAL_REQUIRED",)
+        else:
+            reasons = ("MATCHING_ALLOW",)
         if any(result is ConditionResult.ERROR for _, result in explain):
             reasons += ("COND_ERROR",)
         redact = tuple(sorted(redact_union))
@@ -257,7 +269,8 @@ def _evaluate_policy(
             object.__setattr__(authorization, "_arguments", bound_bytes)
             object.__setattr__(authorization, "_redact", redact)
         incidents = ("COND_ERROR",) if encountered_error else ()
-        return PolicyOutcome(decision, reasons, tuple(explain), redact, authorization, incidents)
+        return PolicyOutcome(decision, reasons, tuple(explain), redact, authorization, incidents,
+                             tuple(matched_rule_ids), policy_version)
     except BindingConflict:
         return PolicyOutcome(Decision.DENY, ("BINDING_CONFLICT",))
     except ArgumentsInvalid:
@@ -278,5 +291,10 @@ def evaluate_policy(
     policy_version: str | None = None,
 ) -> PolicyOutcome:
     """Evaluate without assuming an incident has already been persisted."""
-    return _evaluate_policy(policy, principal, tool, arguments, argument_schema, signals,
-                            resource_field=resource_field, policy_version=policy_version)
+    outcome = _evaluate_policy(policy, principal, tool, arguments, argument_schema, signals,
+                               resource_field=resource_field, policy_version=policy_version)
+    try:
+        version = str(UUID(policy_version)) if policy_version is not None else None
+    except (ValueError, TypeError, AttributeError):
+        version = None
+    return replace(outcome, policy_version=version)

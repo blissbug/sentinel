@@ -82,6 +82,7 @@ async def dry_run_policy(data: DryRunInput, principal: Admin) -> dict[str, objec
                               resource_field=data.resource_field)
     return {"decision": outcome.decision.value, "reasons": outcome.reasons, "redact": outcome.redact,
             "incidents": outcome.incidents,
+            "matched_rule_ids": outcome.matched_rule_ids, "policy_version": outcome.policy_version,
             "explain": [{"rule": rule, "condition": result.value} for rule, result in outcome.explain]}
 
 

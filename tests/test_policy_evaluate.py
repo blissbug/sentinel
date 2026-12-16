@@ -44,6 +44,43 @@ def test_policy_binds_before_schema_validation_and_applies_rules() -> None:
     assert evaluate_policy(policy, principal, "read", {}, SCHEMA, {"risk": None}).decision is Decision.DENY
 
 
+def test_decision_reports_matched_rules_and_version_even_on_early_denial() -> None:
+    policy = compile_policy(load_policy(POLICY))
+    principal = PolicyPrincipal("acme", roles=("support",))
+    version = "00000000-0000-0000-0000-000000000001"
+    allowed = evaluate_policy(policy, principal, "read", {}, SCHEMA, {"risk": 1}, policy_version=version)
+    assert allowed.matched_rule_ids == ("allow",)
+    assert allowed.reasons == ("MATCHING_ALLOW",)
+    assert allowed.policy_version == version
+    denied = evaluate_policy(policy, principal, "read", {}, SCHEMA, {}, policy_version=version)
+    assert denied.matched_rule_ids == ("allow", "deny-risk")
+    assert denied.policy_version == version
+    conflict = evaluate_policy(policy, principal, "read", {"tenant_id": "other"}, SCHEMA, {}, policy_version=version)
+    assert conflict.reasons == ("BINDING_CONFLICT",)
+    assert conflict.matched_rule_ids == ()
+    assert conflict.policy_version == version
+
+
+def test_approval_decision_has_reason_and_matched_rule() -> None:
+    policy = compile_policy(load_policy(POLICY.replace("effect: deny", "effect: require_approval")))
+    outcome = evaluate_policy(policy, PolicyPrincipal("acme", roles=("support",)), "read", {}, SCHEMA, {"risk": 10})
+    assert outcome.decision is Decision.REQUIRE_APPROVAL
+    assert outcome.reasons == ("APPROVAL_REQUIRED",)
+    assert outcome.matched_rule_ids == ("allow", "deny-risk")
+
+
+def test_approval_condition_error_keeps_redaction_obligation() -> None:
+    source = POLICY.replace("effect: deny", "effect: require_approval").replace(
+        "when: {signal: risk, gt: 5}",
+        "when: {signal: risk, gt: 5}\n    obligations: {redact: [secrets]}",
+    )
+    policy = compile_policy(load_policy(source))
+    outcome = evaluate_policy(policy, PolicyPrincipal("acme", roles=("support",)), "read", {}, SCHEMA, {})
+    assert outcome.decision is Decision.REQUIRE_APPROVAL
+    assert outcome.redact == ("secrets",)
+    assert "COND_ERROR" in outcome.reasons
+
+
 def test_cross_tenant_binding_and_invalid_schema_fail_closed() -> None:
     policy = compile_policy(load_policy(POLICY))
     principal = PolicyPrincipal("acme", roles=("support",))

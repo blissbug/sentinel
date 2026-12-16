@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import logging
 import os
 import re
 import time
@@ -15,6 +14,7 @@ from uuid import UUID
 
 import asyncpg
 import redis.asyncio as redis
+import structlog
 from fastapi import Header, HTTPException, Request
 from redis.exceptions import RedisError
 
@@ -57,7 +57,7 @@ async def authenticate(request: Request, authorization: str | None = Header(defa
     address = request.client.host if request.client else "unknown"
     throttle_key = auth_failures(address)
     if "x-tenant-id" in request.headers:
-        logging.getLogger(__name__).warning("Ignored client-supplied tenant header")
+        structlog.get_logger(__name__).warning("Ignored client-supplied tenant header")
     client = None
     connection = None
     try:

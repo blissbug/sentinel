@@ -92,6 +92,7 @@ def test_policy(path: str, request_path: str) -> None:
         raise typer.Exit(1) from None
     typer.echo(json.dumps({"decision": outcome.decision.value, "reasons": outcome.reasons, "redact": outcome.redact,
                            "incidents": outcome.incidents,
+                           "matched_rule_ids": outcome.matched_rule_ids, "policy_version": outcome.policy_version,
                            "explain": [{"rule": rule, "condition": result.value} for rule, result in outcome.explain]}))
 
 

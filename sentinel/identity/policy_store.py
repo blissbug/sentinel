@@ -90,7 +90,7 @@ async def evaluate_stored_policy(
         signals_copy = copy.deepcopy(dict(signals))
         schema_copy = copy.deepcopy(dict(argument_schema))
     except (ArgumentsInvalid, TypeError, ValueError, RecursionError):
-        return PolicyOutcome(Decision.DENY, ("ARGS_INVALID",))
+        return PolicyOutcome(Decision.DENY, ("ARGS_INVALID",), policy_version=str(loaded.version_id))
     outcome = evaluate_policy(loaded.policy, policy_principal, tool, arguments_copy, schema_copy, signals_copy,
                               resource_field=resource_field, policy_version=str(loaded.version_id))
     if not outcome.incidents:

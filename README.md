@@ -35,7 +35,11 @@ For a local simulation of the example request and its explain trace:
 uv run sentinel policy test examples/policies/support.yaml examples/policies/support-request.json
 ```
 
-The preliminary evaluator supports string-glob resource rules using an explicitly supplied trusted top-level resource field and returns the union of supported redaction obligations. It fails closed for unsupported resource matchers or obligations and schema features requiring safe resolution. For a justified unavailable-signal skip, stored-policy evaluation records the condition-error incident before issuing a capability. No gateway currently consumes capabilities or enforces redactions. Policy upload, activation, rollback, dry-run, and active/pinned version loading have initial implementations; per-call revocation and full integration remain outstanding.
+The preliminary evaluator supports string-glob resource rules using an explicitly supplied trusted top-level resource field and returns the union of supported redaction obligations. It fails closed for unsupported resource matchers or obligations and schema features requiring safe resolution. For a justified unavailable-signal skip, stored-policy evaluation records the condition-error incident before issuing a capability. No gateway currently consumes capabilities or enforces redactions. Policy upload, activation, rollback, dry-run, and active/pinned version loading have initial implementations; per-call revocation and full integration remain outstanding. Migration `0004` has been applied to the existing local Docker database; M2 acceptance remains in progress.
+
+Loading a policy version checks its stored revocation status. Emergency revocation of active runs and pending approvals is not implemented yet; those parts are scheduled for M4 and M7.
+
+M3 has a baseline structured redactor and a structlog processor that applies it to Sentinel application events. The processor withholds an event if it cannot redact its values. Standard-library and server logs, audit output, and telemetry are not yet covered. Remaining M2 acceptance checks have been deferred until after M4 at the project owner's request.
 
 ## What is built
 
