@@ -5,11 +5,14 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Annotated
 from uuid import UUID, uuid4
 
 import asyncpg
+import httpx
 import pytest
 import redis
 from fastapi import Depends
@@ -18,14 +21,22 @@ from testcontainers.core.container import DockerContainer
 from typer.testing import CliRunner
 
 from sentinel.app import create_app
+from sentinel.audit import api as audit_api
+from sentinel.audit import batch as audit_batch
+from sentinel.audit.batch import AuditEntry
+from sentinel.audit.queue import AuditQueue
+from sentinel.audit.reader import list_audit_events
+from sentinel.audit.worker import AuditWorker
+from sentinel.audit.writer import AuditConflict, write_audit_event
 from sentinel.cli import app as cli_app
 from sentinel.identity import admin as identity_admin
 from sentinel.identity import auth as identity_auth
+from sentinel.identity.auth import Principal
 from sentinel.identity.keys import digest_key, generate_key
 
 
-@pytest.fixture(scope="module")
-def database_url() -> str:
+@contextmanager
+def _disposable_database():  # type: ignore[no-untyped-def]
     """Start a disposable database; migration failures must fail the test."""
     with (
         DockerContainer("postgres:16")
@@ -70,10 +81,290 @@ def database_url() -> str:
         yield url
 
 
+@pytest.fixture(scope="module")
+def database_url():  # type: ignore[no-untyped-def]
+    with _disposable_database() as url:
+        yield url
+
+
+@pytest.fixture
+def empty_database_url():  # type: ignore[no-untyped-def]
+    with _disposable_database() as url:
+        yield url
+
+
+@pytest.mark.asyncio
+@pytest.mark.inv
+async def test_audit_events_tenant_isolation_and_append_only(database_url: str) -> None:
+    connection = await asyncpg.connect(database_url, timeout=5)
+    tenant_a, tenant_b, event_id = uuid4(), uuid4(), uuid4()
+    principal = Principal(tenant_a, uuid4(), "admin", None, uuid4(), ("admin",))
+    try:
+        table = await connection.fetchrow(
+            "SELECT c.relrowsecurity, c.relforcerowsecurity, pg_get_userbyid(c.relowner) AS owner "
+            "FROM pg_class c WHERE c.oid = 'public.audit_events'::regclass"
+        )
+        assert table is not None
+        assert table["relrowsecurity"] and table["relforcerowsecurity"]
+        assert table["owner"] == "sentinel_migrator"
+        payload_type = await connection.fetchval(
+            "SELECT data_type FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'audit_events' AND column_name = 'payload'"
+        )
+        assert payload_type == "jsonb"
+        nullable = await connection.fetchval(
+            "SELECT is_nullable FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'audit_events' AND column_name = 'created_at'"
+        )
+        assert nullable == "NO"
+        index = await connection.fetchval(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' "
+            "AND tablename = 'audit_events' AND indexname = 'ix_audit_events_tenant_created_id'"
+        )
+        assert index is not None and "(tenant_id, created_at, id)" in index
+        await connection.execute(
+            "INSERT INTO organizations (id, name, status) VALUES ($1, $2, 'active'), ($3, $4, 'active')",
+            tenant_a, str(tenant_a), tenant_b, str(tenant_b),
+        )
+        async with connection.transaction():
+            await connection.execute("SET LOCAL ROLE sentinel_app")
+            await connection.execute("SELECT set_config('app.tenant_id', $1, true)", str(tenant_a))
+            await write_audit_event(connection, principal, event_id, "policy_decision", None, {"event": "deny"})
+            assert await connection.fetchval("SELECT count(*) FROM audit_events WHERE id = $1", event_id) == 1
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                async with connection.transaction():
+                    await connection.execute("UPDATE audit_events SET event_type = 'tool_call' WHERE id = $1", event_id)
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                async with connection.transaction():
+                    await connection.execute("DELETE FROM audit_events WHERE id = $1", event_id)
+        async with connection.transaction():
+            await connection.execute("SET LOCAL ROLE sentinel_app")
+            await connection.execute("SELECT set_config('app.tenant_id', $1, true)", str(tenant_b))
+            assert await connection.fetchval("SELECT count(*) FROM audit_events WHERE id = $1", event_id) == 0
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                async with connection.transaction():
+                    await write_audit_event(connection, principal, uuid4(), "tool_call", None, {})
+        async with connection.transaction():
+            await connection.execute("SET LOCAL ROLE sentinel_app")
+            assert await connection.fetchval("SELECT count(*) FROM audit_events WHERE id = $1", event_id) == 0
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.inv
+async def test_audit_retention_worker_cannot_delete_recent_events(database_url: str) -> None:
+    connection = await asyncpg.connect(database_url, timeout=5)
+    tenants, events = [uuid4(), uuid4()], [uuid4(), uuid4(), uuid4()]
+    transaction = connection.transaction()
+    await transaction.start()
+    try:
+        async with connection.transaction():
+            await connection.execute(
+                "INSERT INTO organizations (id, name, status) VALUES ($1, $2, 'active'), ($3, $4, 'active')",
+                tenants[0], str(tenants[0]), tenants[1], str(tenants[1]),
+            )
+            for event_id, tenant, age in zip(events, [tenants[0], tenants[1], tenants[0]], [91, 91, 89], strict=True):
+                await connection.execute(
+                    "INSERT INTO audit_events (id, tenant_id, event_type, payload, created_at) "
+                    "VALUES ($1, $2, 'policy_decision', '{}'::jsonb, now() - $3 * interval '1 day')",
+                    event_id, tenant, age,
+                )
+            async with connection.transaction():
+                await connection.execute("SET LOCAL ROLE sentinel_worker")
+                visible = await connection.fetch("SELECT id FROM audit_events WHERE id = ANY($1::uuid[])", events)
+                assert {row["id"] for row in visible} == set(events[:2])
+                result = await connection.execute("DELETE FROM audit_events WHERE id = ANY($1::uuid[])", events)
+                assert result == "DELETE 2"
+            await connection.execute("RESET ROLE")
+            assert await connection.fetchval("SELECT count(*) FROM audit_events WHERE id = $1", events[2]) == 1
+    finally:
+        await transaction.rollback()
+        await connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.inv
+async def test_audit_pages_preserve_ties_and_isolate_tenants(database_url: str) -> None:
+    connection = await asyncpg.connect(database_url, timeout=5)
+    tenant_a, tenant_b = uuid4(), uuid4()
+    ids = sorted((uuid4(), uuid4(), uuid4()), reverse=True)
+    stamp = datetime(2025, 1, 1, tzinfo=UTC)
+    principal = Principal(tenant_a, uuid4(), "admin", None, uuid4(), ("admin",))
+    try:
+        await connection.execute(
+            "INSERT INTO organizations (id, name, status) VALUES ($1, $2, 'active'), ($3, $4, 'active')",
+            tenant_a, str(tenant_a), tenant_b, str(tenant_b),
+        )
+        for event_id, tenant in [(event_id, tenant_a) for event_id in ids] + [(uuid4(), tenant_b)]:
+            await connection.execute(
+                "INSERT INTO audit_events (id, tenant_id, event_type, payload, created_at) "
+                "VALUES ($1, $2, 'policy_decision', jsonb_build_object('reasons', "
+                "jsonb_build_array('EXPLICIT_DENY')), $3)", event_id, tenant, stamp,
+            )
+        async with connection.transaction():
+            await connection.execute("SET LOCAL ROLE sentinel_app")
+            await connection.execute("SELECT set_config('app.tenant_id', $1, true)", str(tenant_a))
+            first = await list_audit_events(connection, principal, 2)
+            assert [row["id"] for row in first] == ids[:2]
+            second = await list_audit_events(connection, principal, 2, (first[-1]["created_at"], first[-1]["id"]))
+            assert [row["id"] for row in second] == ids[2:]
+            assert not await list_audit_events(connection, principal, 2, (second[-1]["created_at"], second[-1]["id"]))
+            filtered = await list_audit_events(connection, principal, 10, reason="EXPLICIT_DENY")
+            assert [row["id"] for row in filtered] == ids
+            assert not await list_audit_events(connection, principal, 10, reason="MATCHING_ALLOW")
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.inv
+async def test_audit_endpoint_reads_only_authenticated_tenant(
+    database_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = await asyncpg.connect(database_url, timeout=5)
+    tenant_a, tenant_b = uuid4(), uuid4()
+    event_a, event_b = uuid4(), uuid4()
+    principal = Principal(tenant_a, uuid4(), "admin", None, uuid4(), ("admin",))
+    try:
+        await connection.execute(
+            "INSERT INTO organizations (id, name, status) VALUES ($1, $2, 'active'), ($3, $4, 'active')",
+            tenant_a, str(tenant_a), tenant_b, str(tenant_b),
+        )
+        for event_id, tenant in ((event_a, tenant_a), (event_b, tenant_b)):
+            await connection.execute(
+                "INSERT INTO audit_events (id, tenant_id, event_type, payload) "
+                "VALUES ($1, $2, 'policy_decision', '{\"decision\":\"deny\"}'::jsonb)", event_id, tenant,
+            )
+
+        @asynccontextmanager
+        async def transaction(current: Principal):  # type: ignore[no-untyped-def]
+            async with connection.transaction():
+                await connection.execute("SET LOCAL ROLE sentinel_app")
+                await connection.execute("SELECT set_config('app.tenant_id', $1, true)", str(current.tenant_id))
+                yield connection
+
+        monkeypatch.setattr(audit_api, "tenant_transaction", transaction)
+        app = create_app()
+        app.dependency_overrides[identity_auth.authenticate] = lambda: principal
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get("/admin/v1/audit-events")
+        assert response.status_code == 200
+        assert [event["id"] for event in response.json()["events"]] == [str(event_a)]
+        assert response.json()["events"][0]["payload"] == {"decision": "deny"}
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_audit_batch_rolls_back_all_events_on_database_failure(
+    database_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = await asyncpg.connect(database_url, timeout=5)
+    tenant_id, duplicate_id = uuid4(), uuid4()
+    principal = Principal(tenant_id, uuid4(), "admin", None, uuid4(), ("admin",))
+    try:
+        await connection.execute(
+            "INSERT INTO organizations (id, name, status) VALUES ($1, $2, 'active')", tenant_id, str(tenant_id),
+        )
+
+        @asynccontextmanager
+        async def transaction(current: Principal):  # type: ignore[no-untyped-def]
+            async with connection.transaction():
+                await connection.execute("SET LOCAL ROLE sentinel_app")
+                await connection.execute("SELECT set_config('app.tenant_id', $1, true)", str(current.tenant_id))
+                yield connection
+
+        monkeypatch.setattr(audit_batch, "tenant_transaction", transaction)
+        events = [AuditEntry(duplicate_id, "tool_call", None, {"password": "hidden"}),
+                  AuditEntry(duplicate_id, "tool_call", None, {})]
+        with pytest.raises(AuditConflict):
+            await audit_batch.write_audit_batch(principal, events)
+        assert await connection.fetchval("SELECT count(*) FROM audit_events WHERE id = $1", duplicate_id) == 0
+        await audit_batch.write_audit_batch(principal, events[:1])
+        stored = await connection.fetchval("SELECT payload::text FROM audit_events WHERE id = $1", duplicate_id)
+        assert "hidden" not in stored and "[REDACTED]" in stored
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.inv
+async def test_audit_worker_persists_and_acknowledges_for_trusted_tenant(
+    database_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = await asyncpg.connect(database_url, timeout=5)
+    tenant_id, event_id = uuid4(), uuid4()
+    principal = Principal(tenant_id, uuid4(), "admin", None, uuid4(), ("admin",))
+    try:
+        await connection.execute(
+            "INSERT INTO organizations (id, name, status) VALUES ($1, $2, 'active')", tenant_id, str(tenant_id),
+        )
+
+        @asynccontextmanager
+        async def transaction(current: Principal):  # type: ignore[no-untyped-def]
+            async with connection.transaction():
+                await connection.execute("SET LOCAL ROLE sentinel_app")
+                await connection.execute("SELECT set_config('app.tenant_id', $1, true)", str(current.tenant_id))
+                yield connection
+
+        monkeypatch.setattr(audit_batch, "tenant_transaction", transaction)
+        queue = AuditQueue(1)
+        await queue.submit({"event_id": str(event_id), "event_type": "tool_call", "argument_hash": None,
+                            "payload": {"password": "private"}}, critical=False)
+        worker = AuditWorker(queue, principal, 1)
+        await worker.run_once()
+        await asyncio.wait_for(queue.join(), timeout=1)
+        row = await connection.fetchrow("SELECT tenant_id, payload::text AS payload FROM audit_events WHERE id = $1", event_id)
+        assert row is not None and row["tenant_id"] == tenant_id
+        assert "private" not in row["payload"] and "[REDACTED]" in row["payload"]
+        assert worker.pending is None
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.inv
+async def test_audit_replay_matches_and_cross_tenant_collisions_fail(database_url: str) -> None:
+    connection = await asyncpg.connect(database_url, timeout=5)
+    tenant_a, tenant_b, event_id = uuid4(), uuid4(), uuid4()
+    principal_a = Principal(tenant_a, uuid4(), "admin", None, uuid4(), ("admin",))
+    principal_b = Principal(tenant_b, uuid4(), "admin", None, uuid4(), ("admin",))
+    try:
+        await connection.execute(
+            "INSERT INTO organizations (id, name, status) VALUES ($1, $2, 'active'), ($3, $4, 'active')",
+            tenant_a, str(tenant_a), tenant_b, str(tenant_b),
+        )
+        async with connection.transaction():
+            await connection.execute("SET LOCAL ROLE sentinel_app")
+            await connection.execute("SELECT set_config('app.tenant_id', $1, true)", str(tenant_a))
+            await write_audit_event(connection, principal_a, event_id, "tool_call", None, {"result": "ok"})
+            await write_audit_event(connection, principal_a, event_id, "tool_call", None, {"result": "ok"})
+            with pytest.raises(AuditConflict):
+                await write_audit_event(connection, principal_a, event_id, "tool_call", None, {"result": "different"})
+            assert await connection.fetchval("SELECT count(*) FROM audit_events WHERE id = $1", event_id) == 1
+        async with connection.transaction():
+            await connection.execute("SET LOCAL ROLE sentinel_app")
+            await connection.execute("SELECT set_config('app.tenant_id', $1, true)", str(tenant_b))
+            with pytest.raises((AuditConflict, asyncpg.InsufficientPrivilegeError)):
+                async with connection.transaction():
+                    await write_audit_event(connection, principal_b, event_id, "tool_call", None, {"result": "ok"})
+    finally:
+        await connection.close()
+
+
+def test_audit_migration_downgrade_upgrade_round_trip(database_url: str) -> None:
+    env = os.environ | {"MIGRATION_DATABASE_URL": database_url.replace("postgresql://", "postgresql+asyncpg://", 1)}
+    for revision in ("0004", "head"):
+        command = "downgrade" if revision == "0004" else "upgrade"
+        subprocess.run([sys.executable, "-m", "alembic", command, revision], env=env, check=True, timeout=60)
+
+
 @pytest.mark.asyncio
 async def test_FR_AUTH_02_bootstrap_creates_admin_once(
-    database_url: str, monkeypatch: pytest.MonkeyPatch
+    empty_database_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    database_url = empty_database_url
     pepper = b"a-test-only-pepper-with-32-bytes"
     monkeypatch.setenv("BOOTSTRAP_DATABASE_URL", database_url)
     monkeypatch.setenv("SENTINEL_KEY_PEPPER", pepper.decode())

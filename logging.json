@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "disable_existing_loggers": false,
+  "filters": {
+    "redact": {"()": "sentinel.logging_filter.RedactingLogFilter"}
+  },
+  "formatters": {
+    "safe": {"format": "%(levelname)s %(message)s"}
+  },
+  "handlers": {
+    "stderr": {
+      "class": "logging.StreamHandler",
+      "stream": "ext://sys.stderr",
+      "formatter": "safe",
+      "filters": ["redact"]
+    }
+  },
+  "root": {"handlers": ["stderr"], "level": "INFO"},
+  "loggers": {
+    "uvicorn": {"handlers": ["stderr"], "level": "INFO", "propagate": false},
+    "uvicorn.error": {"level": "INFO", "propagate": true},
+    "uvicorn.access": {"handlers": [], "level": "CRITICAL", "propagate": false}
+  }
+}

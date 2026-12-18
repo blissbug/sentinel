@@ -5,11 +5,14 @@ import hashlib
 import json
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from sentinel.audit.metrics import observe_policy_decision
+from sentinel.audit.producer import enqueue_policy_decision
 from sentinel.db.session import tenant_transaction
 from sentinel.identity.admin import Admin
+from sentinel.metrics import POLICY_EVALUATION_DURATION
 from sentinel.policy.compiler import PolicyCompileError, compile_policy
 from sentinel.policy.evaluate import PolicyPrincipal, evaluate_policy
 from sentinel.policy.lint import lint_warnings
@@ -73,13 +76,19 @@ async def validate_policy(data: PolicyInput, principal: Admin) -> dict[str, obje
 
 
 @router.post("/dry-run")
-async def dry_run_policy(data: DryRunInput, principal: Admin) -> dict[str, object]:
+async def dry_run_policy(data: DryRunInput, principal: Admin, request: Request) -> dict[str, object]:
     """Simulate a policy using the authenticated tenant and supplied test inputs."""
     _validated(data.source)
     policy = compile_policy(load_policy(data.source))
     simulated = PolicyPrincipal(str(principal.tenant_id), str(principal.user_id), roles=tuple(data.roles))
-    outcome = evaluate_policy(policy, simulated, data.tool, data.arguments, data.argument_schema, data.signals,
-                              resource_field=data.resource_field)
+    with POLICY_EVALUATION_DURATION.time():
+        outcome = evaluate_policy(policy, simulated, data.tool, data.arguments, data.argument_schema, data.signals,
+                                  resource_field=data.resource_field)
+    try:
+        await enqueue_policy_decision(request.app.state.audit_runtime, principal, outcome)
+        observe_policy_decision(outcome)
+    except (RuntimeError, ValueError):
+        raise HTTPException(503, "Audit unavailable") from None
     return {"decision": outcome.decision.value, "reasons": outcome.reasons, "redact": outcome.redact,
             "incidents": outcome.incidents,
             "matched_rule_ids": outcome.matched_rule_ids, "policy_version": outcome.policy_version,

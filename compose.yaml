@@ -12,6 +12,16 @@ services:
   redis:
     image: redis:7-alpine
 
+  audit-worker:
+    profiles: ["retention"]
+    build: .
+    command: ["/app/.venv/bin/python", "-m", "sentinel.audit.retention"]
+    environment:
+      AUDIT_WORKER_DATABASE_URL: ${AUDIT_WORKER_DATABASE_URL:-}
+    restart: on-failure
+    depends_on:
+      - postgres
+
   api:
     build: .
     environment:

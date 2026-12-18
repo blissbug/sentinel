@@ -19,6 +19,7 @@ from fastapi import Header, HTTPException, Request
 from redis.exceptions import RedisError
 
 from sentinel.identity.keys import verify_key
+from sentinel.metrics import AUTH_FAILURES
 from sentinel.redis_keys import auth_failures
 
 _KEY = re.compile(r"snl_(exec|admin)_([A-Za-z0-9]{12})_[A-Za-z0-9_-]{43}=")
@@ -98,6 +99,7 @@ async def authenticate(request: Request, authorization: str | None = Header(defa
                 or record["revoked_at"] is not None
                 or (record["expires_at"] is not None and record["expires_at"] <= now)
             ):
+                AUTH_FAILURES.inc()
                 await client.eval(_RECORD_FAILURE, 1, throttle_key, _FAILURE_WINDOW)
                 raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
 
@@ -126,6 +128,7 @@ async def authenticate(request: Request, authorization: str | None = Header(defa
                     active = agent is not None and agent["active"]
                     roles = tuple(agent["roles"]) if agent else ()
                 if not tenant_active or not active or (record["kind"] == "admin" and not roles):
+                    AUTH_FAILURES.inc()
                     await client.eval(_RECORD_FAILURE, 1, throttle_key, _FAILURE_WINDOW)
                     raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
                 principal = Principal(
